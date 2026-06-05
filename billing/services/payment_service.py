@@ -23,9 +23,14 @@ from billing.domain.errors import (
     PSPTransientError,
     ValidationError,
 )
-from billing.domain.models import Money, Payment
+from billing.domain.models import Money, Notification, Payment
 from billing.ports.psp import PaymentGateway
-from billing.ports.repository import InvoiceRepository, PaymentRepository
+from billing.ports.repository import (
+    CustomerRepository,
+    InvoiceRepository,
+    NotificationRepository,
+    PaymentRepository,
+)
 
 logger = logging.getLogger("billing.payment")
 
@@ -53,11 +58,16 @@ class PaymentService:
         payments: PaymentRepository,
         gateway: PaymentGateway,
         retry_policy: RetryPolicy | None = None,
+        *,
+        customers: CustomerRepository | None = None,
+        notifications: NotificationRepository | None = None,
     ) -> None:
         self._invoices = invoices
         self._payments = payments
         self._gateway = gateway
         self._retry = retry_policy or RetryPolicy()
+        self._customers = customers
+        self._notifications = notifications
 
     def charge(self, invoice_id: str, idempotency_key: str, amount: Money) -> Payment:
         if not idempotency_key:
@@ -106,7 +116,42 @@ class PaymentService:
                 "attempts": payment.attempts,
             },
         )
+
+        # 6. Confirmation : dépose une intention de notification (best-effort).
+        self._enqueue_confirmation(invoice, payment)
         return payment
+
+    def _enqueue_confirmation(self, invoice, payment: Payment) -> None:
+        """Persiste une intention de notification (outbox). Best-effort : toute
+        erreur est loggée mais n'interrompt jamais le débit déjà réussi."""
+        if self._customers is None or self._notifications is None:
+            return
+        try:
+            customer = self._customers.get(invoice.customer_id)
+            if customer is None or not customer.email:
+                logger.warning(
+                    "notification.skipped_no_customer",
+                    extra={
+                        "invoice_id": invoice.id,
+                        "customer_id": invoice.customer_id,
+                    },
+                )
+                return
+            notification = Notification.create(
+                to_email=customer.email,
+                invoice_id=invoice.id,
+                amount=payment.amount,
+                psp_reference=payment.psp_reference,
+            )
+            self._notifications.add(notification)
+            logger.info(
+                "notification.enqueued",
+                extra={"notification_id": notification.id, "invoice_id": invoice.id},
+            )
+        except Exception:
+            logger.exception(
+                "notification.enqueue_failed", extra={"invoice_id": invoice.id}
+            )
 
     def _charge_with_retry(self, payment: Payment, customer_id: str) -> Payment:
         last_transient: PSPTransientError | None = None

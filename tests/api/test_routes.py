@@ -3,6 +3,8 @@ import pytest
 from billing.adapters.mock_psp import MockPaymentGateway
 from billing.api.app import create_app
 from billing.config import build_dependencies
+from billing.domain.models import Customer
+from tests.fakes import FakeNotifier
 
 
 @pytest.fixture
@@ -154,3 +156,30 @@ class TestGetPayment:
 
     def test_get_missing_payment_returns_404(self, client):
         assert client.get("/payments/pay_nope").status_code == 404
+
+
+class TestChargeSendsConfirmation:
+    def test_confirmation_email_sent_after_charge(self):
+        fake = FakeNotifier()
+        deps = build_dependencies(notifier=fake, retry_base_delay=0.0)
+        deps.customers.add(Customer(id="cust_1", email="client@example.com"))
+        app = create_app(deps)
+        app.testing = True
+        client = app.test_client()
+
+        inv_id = client.post(
+            "/invoices",
+            json={"customer_id": "cust_1", "amount_cents": 1500, "currency": "EUR"},
+        ).get_json()["id"]
+        resp = client.post(
+            f"/invoices/{inv_id}/charge",
+            json={"amount_cents": 1500, "currency": "EUR"},
+            headers={"Idempotency-Key": "k1"},
+        )
+        assert resp.status_code == 200  # débit inchangé
+
+        # l'email part hors requête : on déclenche le dispatcher manuellement
+        assert deps.dispatcher.dispatch_pending() == 1
+        assert len(fake.sent) == 1
+        assert fake.sent[0]["to"] == "client@example.com"
+        assert str(inv_id) in fake.sent[0]["body"]

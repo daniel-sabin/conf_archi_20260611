@@ -31,6 +31,9 @@ toucher au métier : il suffit de fournir un autre adapter dans `config.py`.
   `PENDING -> SUCCEEDED|FAILED`, persisté à chaque étape.
 - **Observabilité** — logs structurés (`charge.started`, `charge.succeeded`,
   `charge.declined`, `charge.transient_error`, ...).
+- **Notifications** — après un débit réussi, une confirmation est déposée dans un
+  *outbox* puis envoyée par email (SMTP) par un worker hors requête ; l'échec
+  d'envoi n'impacte jamais le débit, et le replay idempotent n'envoie pas de doublon.
 
 ## Installation
 
@@ -85,3 +88,24 @@ curl -X POST localhost:5000/invoices/<INV_ID>/charge \
   -H 'Idempotency-Key: abc' \
   -d '{"amount_cents":4990,"currency":"EUR"}'
 ```
+
+## Notifications (email de confirmation)
+
+Après chaque débit réussi, `PaymentService` dépose une notification dans un outbox
+(`NotificationRepository`). Un `NotificationDispatcher` l'envoie via SMTP, hors du
+chemin requête (thread daemon démarré par `wsgi.py`). Best-effort : un échec SMTP
+est retryé (jusqu'à `max_attempts`) sans jamais faire échouer le débit.
+
+Configuration SMTP via l'environnement :
+
+| Variable | Défaut | Rôle |
+|---|---|---|
+| `SMTP_HOST` | `localhost` | Hôte SMTP (ex. Mailpit en dev) |
+| `SMTP_PORT` | `1025` | Port SMTP |
+| `SMTP_FROM` | `billing@example.com` | Expéditeur |
+| `SMTP_USERNAME` | _(vide)_ | Login (optionnel) |
+| `SMTP_PASSWORD` | _(vide)_ | Mot de passe (optionnel) |
+| `SMTP_USE_TLS` | `false` | STARTTLS (`true`/`false`) |
+
+En dev, lancer un serveur SMTP de capture (ex. [Mailpit](https://github.com/axllent/mailpit))
+sur `localhost:1025` pour visualiser les emails.
