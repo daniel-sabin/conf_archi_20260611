@@ -8,8 +8,19 @@ from __future__ import annotations
 
 import threading
 
-from billing.domain.models import Invoice, Payment
-from billing.ports.repository import InvoiceRepository, PaymentRepository
+from billing.domain.models import (
+    Customer,
+    Invoice,
+    Notification,
+    NotificationStatus,
+    Payment,
+)
+from billing.ports.repository import (
+    CustomerRepository,
+    InvoiceRepository,
+    NotificationRepository,
+    PaymentRepository,
+)
 
 
 class InMemoryInvoiceRepository(InvoiceRepository):
@@ -54,3 +65,45 @@ class InMemoryPaymentRepository(PaymentRepository):
         with self._lock:
             self._items[payment.id] = payment
             self._by_key[payment.idempotency_key] = payment.id
+
+
+class InMemoryCustomerRepository(CustomerRepository):
+    def __init__(self, seed: list[Customer] | None = None) -> None:
+        self._items: dict[str, Customer] = {c.id: c for c in (seed or [])}
+        self._lock = threading.RLock()
+
+    def add(self, customer: Customer) -> None:
+        with self._lock:
+            self._items[customer.id] = customer
+
+    def get(self, customer_id: str) -> Customer | None:
+        with self._lock:
+            return self._items.get(customer_id)
+
+
+class InMemoryNotificationRepository(NotificationRepository):
+    def __init__(self) -> None:
+        self._items: dict[str, Notification] = {}
+        self._lock = threading.RLock()
+
+    def add(self, notification: Notification) -> None:
+        with self._lock:
+            self._items[notification.id] = notification
+
+    def get(self, notification_id: str) -> Notification | None:
+        with self._lock:
+            return self._items.get(notification_id)
+
+    def save(self, notification: Notification) -> None:
+        with self._lock:
+            self._items[notification.id] = notification
+
+    def list_pending(self, limit: int) -> list[Notification]:
+        with self._lock:
+            pending = [
+                n
+                for n in self._items.values()
+                if n.status is NotificationStatus.PENDING
+            ]
+        pending.sort(key=lambda n: n.created_at)
+        return pending[:limit]
