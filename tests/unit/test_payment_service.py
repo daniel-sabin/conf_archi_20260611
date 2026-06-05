@@ -1,7 +1,9 @@
 import pytest
 
 from billing.adapters.memory_repo import (
+    InMemoryCustomerRepository,
     InMemoryInvoiceRepository,
+    InMemoryNotificationRepository,
     InMemoryPaymentRepository,
 )
 from billing.adapters.mock_psp import MockPaymentGateway
@@ -12,7 +14,14 @@ from billing.domain.errors import (
     PSPTransientError,
     ValidationError,
 )
-from billing.domain.models import Invoice, InvoiceStatus, Money, PaymentStatus
+from billing.domain.models import (
+    Customer,
+    Invoice,
+    InvoiceStatus,
+    Money,
+    NotificationStatus,
+    PaymentStatus,
+)
 from billing.services.payment_service import PaymentService, RetryPolicy
 
 
@@ -30,6 +39,84 @@ def open_invoice(invoices, amount=Money(1500)):
     inv = Invoice.create(customer_id="cust_1", amount=amount)
     invoices.add(inv)
     return inv
+
+
+def make_service_with_notifications(gateway=None, with_customer=True):
+    invoices = InMemoryInvoiceRepository()
+    payments = InMemoryPaymentRepository()
+    customers = InMemoryCustomerRepository()
+    notifications = InMemoryNotificationRepository()
+    gateway = gateway or MockPaymentGateway()
+    policy = RetryPolicy(max_attempts=3, base_delay=0.0, sleep=lambda _: None)
+    if with_customer:
+        customers.add(Customer(id="cust_1", email="client@example.com"))
+    service = PaymentService(
+        invoices, payments, gateway, retry_policy=policy,
+        customers=customers, notifications=notifications,
+    )
+    return service, invoices, payments, notifications
+
+
+class TestNotificationEnqueue:
+    def test_successful_charge_enqueues_pending_notification(self):
+        service, invoices, payments, notifications = make_service_with_notifications()
+        inv = open_invoice(invoices)
+
+        payment = service.charge(inv.id, idempotency_key="k1", amount=inv.amount)
+
+        pending = notifications.list_pending(10)
+        assert len(pending) == 1
+        n = pending[0]
+        assert n.status is NotificationStatus.PENDING
+        assert n.to_email == "client@example.com"
+        assert n.invoice_id == inv.id
+        assert n.psp_reference == payment.psp_reference
+        assert n.amount == inv.amount
+
+    def test_declined_charge_enqueues_nothing(self):
+        service, invoices, payments, notifications = make_service_with_notifications(
+            gateway=MockPaymentGateway(behavior="decline")
+        )
+        inv = open_invoice(invoices)
+        with pytest.raises(PSPDeclined):
+            service.charge(inv.id, idempotency_key="k1", amount=inv.amount)
+        assert notifications.list_pending(10) == []
+
+    def test_exhausted_retries_enqueues_nothing(self):
+        service, invoices, payments, notifications = make_service_with_notifications(
+            gateway=MockPaymentGateway(transient_failures=10)
+        )
+        inv = open_invoice(invoices)
+        with pytest.raises(PSPTransientError):
+            service.charge(inv.id, idempotency_key="k1", amount=inv.amount)
+        assert notifications.list_pending(10) == []
+
+    def test_idempotent_replay_enqueues_once(self):
+        service, invoices, payments, notifications = make_service_with_notifications()
+        inv = open_invoice(invoices)
+        service.charge(inv.id, idempotency_key="k1", amount=inv.amount)
+        service.charge(inv.id, idempotency_key="k1", amount=inv.amount)
+        assert len(notifications.list_pending(10)) == 1
+
+    def test_missing_customer_does_not_break_charge(self):
+        service, invoices, payments, notifications = make_service_with_notifications(
+            with_customer=False
+        )
+        inv = open_invoice(invoices)
+        payment = service.charge(inv.id, idempotency_key="k1", amount=inv.amount)
+        assert payment.status is PaymentStatus.SUCCEEDED
+        assert notifications.list_pending(10) == []
+
+    def test_enqueue_failure_does_not_break_charge(self):
+        service, invoices, payments, notifications = make_service_with_notifications()
+
+        def boom(_):
+            raise RuntimeError("outbox down")
+
+        notifications.add = boom  # simule une panne de l'outbox
+        inv = open_invoice(invoices)
+        payment = service.charge(inv.id, idempotency_key="k1", amount=inv.amount)
+        assert payment.status is PaymentStatus.SUCCEEDED
 
 
 class TestChargeSuccess:
