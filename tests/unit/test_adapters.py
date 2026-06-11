@@ -1,5 +1,6 @@
 import pytest
 
+from billing.adapters.memory_idempotency import InMemoryIdempotencyStore
 from billing.adapters.memory_repo import InMemoryInvoiceRepository, InMemoryPaymentRepository
 from billing.adapters.mock_psp import MockPaymentGateway
 from billing.domain.errors import PSPDeclined, PSPTransientError
@@ -26,15 +27,30 @@ class TestInMemoryInvoiceRepository:
 
 
 class TestInMemoryPaymentRepository:
-    def test_add_and_lookup_by_idempotency_key(self):
+    def test_add_then_get(self):
         repo = InMemoryPaymentRepository()
-        p = Payment.create(invoice_id="i1", idempotency_key="k1", amount=Money(1500))
+        p = Payment.create(invoice_id="i1", amount=Money(1500))
         repo.add(p)
         assert repo.get(p.id) == p
-        assert repo.get_by_idempotency_key("k1") == p
 
-    def test_lookup_missing_key_returns_none(self):
-        assert InMemoryPaymentRepository().get_by_idempotency_key("k") is None
+    def test_get_missing_returns_none(self):
+        assert InMemoryPaymentRepository().get("nope") is None
+
+
+class TestInMemoryIdempotencyStore:
+    def test_bind_then_get(self):
+        store = InMemoryIdempotencyStore()
+        store.bind("k1", "pay_1")
+        assert store.get("k1") == "pay_1"
+
+    def test_get_unknown_key_returns_none(self):
+        assert InMemoryIdempotencyStore().get("k") is None
+
+    def test_first_bind_wins(self):
+        store = InMemoryIdempotencyStore()
+        store.bind("k1", "pay_1")
+        store.bind("k1", "pay_2")  # ignoré : la clé est déjà liée
+        assert store.get("k1") == "pay_1"
 
 
 class TestMockPaymentGateway:

@@ -31,8 +31,5 @@ class PaymentRepository(ABC):
     def get(self, payment_id: str) -> Payment | None: ...
 
     @abstractmethod
-    def get_by_idempotency_key(self, key: str) -> Payment | None: ...
-
-    @abstractmethod
     def save(self, payment: Payment) -> None:
         """Insère ou met à jour (upsert) le paiement."""

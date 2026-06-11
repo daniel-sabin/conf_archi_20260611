@@ -32,12 +32,16 @@ def open_invoice(invoices, amount=Money(1500)):
     return inv
 
 
+# Le service ne connaît plus la clé d'idempotence client : il débite, point.
+# La dé-duplication par clé est testée dans test_idempotent_charge.py.
+
+
 class TestChargeSuccess:
     def test_charges_and_marks_invoice_paid(self):
         service, invoices, payments, gw = make_service()
         inv = open_invoice(invoices)
 
-        payment = service.charge(inv.id, idempotency_key="k1", amount=inv.amount)
+        payment = service.charge(inv.id, amount=inv.amount)
 
         assert payment.status is PaymentStatus.SUCCEEDED
         assert payment.psp_reference
@@ -45,37 +49,43 @@ class TestChargeSuccess:
         assert payments.get(payment.id) is not None
         assert gw.call_count == 1
 
+    def test_psp_idempotency_key_is_derived_from_payment_id(self):
+        # la clé d'idempotence transmise au PSP est l'id du paiement, jamais
+        # une clé client (qui n'existe pas à cette couche).
+        captured = {}
+
+        class CapturingGateway(MockPaymentGateway):
+            def charge(self, *, amount, customer_id, idempotency_key):
+                captured["key"] = idempotency_key
+                return super().charge(
+                    amount=amount, customer_id=customer_id, idempotency_key=idempotency_key
+                )
+
+        service, invoices, payments, _ = make_service(gateway=CapturingGateway())
+        inv = open_invoice(invoices)
+
+        payment = service.charge(inv.id, amount=inv.amount)
+        assert captured["key"] == payment.id
+
 
 class TestChargeValidation:
     def test_missing_invoice_raises(self):
         service, invoices, *_ = make_service()
         with pytest.raises(InvoiceNotFound):
-            service.charge("inv_unknown", idempotency_key="k1", amount=Money(1500))
+            service.charge("inv_unknown", amount=Money(1500))
 
     def test_already_paid_invoice_raises(self):
         service, invoices, *_ = make_service()
         inv = open_invoice(invoices)
-        service.charge(inv.id, idempotency_key="k1", amount=inv.amount)
+        service.charge(inv.id, amount=inv.amount)
         with pytest.raises(AlreadyPaid):
-            service.charge(inv.id, idempotency_key="k2", amount=inv.amount)
+            service.charge(inv.id, amount=inv.amount)
 
     def test_amount_mismatch_raises(self):
         service, invoices, *_ = make_service()
         inv = open_invoice(invoices, amount=Money(1500))
         with pytest.raises(ValidationError):
-            service.charge(inv.id, idempotency_key="k1", amount=Money(9999))
-
-
-class TestIdempotency:
-    def test_same_key_does_not_double_charge(self):
-        service, invoices, payments, gw = make_service()
-        inv = open_invoice(invoices)
-
-        first = service.charge(inv.id, idempotency_key="k1", amount=inv.amount)
-        second = service.charge(inv.id, idempotency_key="k1", amount=inv.amount)
-
-        assert first.id == second.id
-        assert gw.call_count == 1  # un seul appel PSP
+            service.charge(inv.id, amount=Money(9999))
 
 
 class TestDecline:
@@ -85,15 +95,17 @@ class TestDecline:
         )
         inv = open_invoice(invoices)
 
-        with pytest.raises(PSPDeclined):
-            service.charge(inv.id, idempotency_key="k1", amount=inv.amount)
+        with pytest.raises(PSPDeclined) as exc_info:
+            service.charge(inv.id, amount=inv.amount)
 
         # refus définitif : pas de retry
         assert gw.call_count == 1
-        # facture toujours ouverte, paiement marqué FAILED et persisté
+        # facture toujours ouverte
         assert invoices.get(inv.id).status is InvoiceStatus.OPEN
-        stored = payments.get_by_idempotency_key("k1")
-        assert stored.status is PaymentStatus.FAILED
+        # le paiement FAILED est persisté et référencé par l'exception
+        # (la couche d'idempotence s'en sert pour lier la clé)
+        failed = payments.get(exc_info.value.payment_id)
+        assert failed.status is PaymentStatus.FAILED
 
 
 class TestRetry:
@@ -103,7 +115,7 @@ class TestRetry:
         )
         inv = open_invoice(invoices)
 
-        payment = service.charge(inv.id, idempotency_key="k1", amount=inv.amount)
+        payment = service.charge(inv.id, amount=inv.amount)
 
         assert payment.status is PaymentStatus.SUCCEEDED
         assert gw.call_count == 3  # 2 échecs transitoires + 1 succès
@@ -115,10 +127,10 @@ class TestRetry:
         )
         inv = open_invoice(invoices)
 
-        with pytest.raises(PSPTransientError):
-            service.charge(inv.id, idempotency_key="k1", amount=inv.amount)
+        with pytest.raises(PSPTransientError) as exc_info:
+            service.charge(inv.id, amount=inv.amount)
 
         assert gw.call_count == 3
         assert invoices.get(inv.id).status is InvoiceStatus.OPEN
-        stored = payments.get_by_idempotency_key("k1")
-        assert stored.status is PaymentStatus.FAILED
+        failed = payments.get(exc_info.value.payment_id)
+        assert failed.status is PaymentStatus.FAILED

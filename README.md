@@ -10,9 +10,10 @@ API REST (Flask).
 ```
 billing/
   domain/      # cœur métier : Money, Invoice, Payment, erreurs (zéro dépendance)
-  ports/       # interfaces : PaymentGateway, *Repository
-  adapters/    # implémentations : MockPaymentGateway, InMemory*Repository
-  services/    # orchestration : InvoiceService, PaymentService (idempotence, retry)
+  ports/       # interfaces : PaymentGateway, *Repository, IdempotencyStore
+  adapters/    # implémentations : MockPaymentGateway, InMemory*Repository, InMemoryIdempotencyStore
+  services/    # orchestration : InvoiceService, PaymentService (débit + retry),
+               #   IdempotentChargeService (idempotence, en bord)
   api/         # Flask : app factory, routes, sérialisation, mapping erreurs->HTTP
   config.py    # composition root (assemble les dépendances)
 ```
@@ -24,7 +25,11 @@ toucher au métier : il suffit de fournir un autre adapter dans `config.py`.
 ## Robustesse
 
 - **Idempotence** — une `Idempotency-Key` = un seul débit ; rejouer renvoie le
-  résultat initial.
+  résultat initial. C'est un *concern transverse* traité en bord d'application
+  (`IdempotentChargeService` + `IdempotencyStore`) : le cœur métier, le port PSP
+  et la persistance des paiements ignorent tout de cette clé. La clé
+  d'idempotence du PSP, elle, est dérivée de l'id du paiement (sans lien avec
+  celle du client).
 - **Retry** — backoff exponentiel sur erreurs PSP *transitoires* uniquement ;
   un refus de carte n'est jamais retryé.
 - **Transitions d'état** — facture `OPEN -> PAID` ; paiement
@@ -42,7 +47,7 @@ python3 -m venv .venv
 ## Lancer les tests
 
 ```bash
-.venv/bin/python -m pytest          # 46 tests
+.venv/bin/python -m pytest          # 55 tests
 ```
 
 ## Lancer l'API

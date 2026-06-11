@@ -40,26 +40,24 @@ class TestInvoice:
 
 class TestPayment:
     def test_new_payment_is_pending(self):
-        p = Payment.create(
-            invoice_id="inv_1", idempotency_key="key_1", amount=Money(1500, "EUR")
-        )
+        p = Payment.create(invoice_id="inv_1", amount=Money(1500, "EUR"))
         assert p.status is PaymentStatus.PENDING
         assert p.attempts == 0
         assert p.psp_reference is None
 
     def test_record_attempt_increments(self):
-        p = Payment.create(invoice_id="inv_1", idempotency_key="k", amount=Money(1500))
+        p = Payment.create(invoice_id="inv_1", amount=Money(1500))
         p2 = p.record_attempt()
         assert p2.attempts == 1
         assert p.attempts == 0
 
     def test_mark_succeeded_sets_reference(self):
-        p = Payment.create(invoice_id="inv_1", idempotency_key="k", amount=Money(1500))
+        p = Payment.create(invoice_id="inv_1", amount=Money(1500))
         done = p.mark_succeeded(psp_reference="ch_abc")
         assert done.status is PaymentStatus.SUCCEEDED
         assert done.psp_reference == "ch_abc"
 
     def test_mark_failed(self):
-        p = Payment.create(invoice_id="inv_1", idempotency_key="k", amount=Money(1500))
+        p = Payment.create(invoice_id="inv_1", amount=Money(1500))
         failed = p.mark_failed()
         assert failed.status is PaymentStatus.FAILED

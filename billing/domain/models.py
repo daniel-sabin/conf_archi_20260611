@@ -87,7 +87,6 @@ class Invoice:
 class Payment:
     id: str
     invoice_id: str
-    idempotency_key: str
     amount: Money
     status: PaymentStatus = PaymentStatus.PENDING
     psp_reference: str | None = None
@@ -96,15 +95,10 @@ class Payment:
     updated_at: datetime = field(default_factory=_now)
 
     @classmethod
-    def create(
-        cls, invoice_id: str, idempotency_key: str, amount: Money
-    ) -> "Payment":
-        if not idempotency_key:
-            raise ValidationError("idempotency_key requise")
+    def create(cls, invoice_id: str, amount: Money) -> "Payment":
         return cls(
             id=_new_id("pay"),
             invoice_id=invoice_id,
-            idempotency_key=idempotency_key,
             amount=amount,
         )
 

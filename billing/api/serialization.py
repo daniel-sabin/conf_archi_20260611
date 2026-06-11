@@ -34,7 +34,6 @@ def payment_to_dict(payment: Payment) -> dict[str, Any]:
     return {
         "id": payment.id,
         "invoice_id": payment.invoice_id,
-        "idempotency_key": payment.idempotency_key,
         "amount_cents": payment.amount.amount_cents,
         "currency": payment.amount.currency,
         "status": payment.status.value,

@@ -21,7 +21,18 @@ class AlreadyPaid(BillingError):
 
 
 class PaymentError(BillingError):
-    """Racine des erreurs liées au paiement / PSP."""
+    """Racine des erreurs liées au paiement / PSP.
+
+    Lorsqu'elle est levée par l'orchestration d'un débit, `payment_id`
+    référence le paiement (FAILED) déjà persisté. La couche d'idempotence,
+    en bord d'application, s'en sert pour lier la clé à ce paiement : ainsi
+    un rejeu renvoie le même résultat sans re-débiter. Le cœur métier, lui,
+    ignore tout de cette clé.
+    """
+
+    def __init__(self, *args: object, payment_id: str | None = None) -> None:
+        super().__init__(*args)
+        self.payment_id = payment_id
 
 
 class PSPDeclined(PaymentError):

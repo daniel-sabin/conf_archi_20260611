@@ -1,11 +1,15 @@
 """Orchestration du débit d'une facture.
 
 Responsabilités :
-  - idempotence (une idempotency_key = un débit),
   - vérifications métier (facture existe, débitable, montant cohérent),
   - appel PSP avec retry sur erreurs transitoires uniquement,
   - transitions d'état et persistance,
   - logging structuré.
+
+L'idempotence du *client* (rejouer une commande sans re-débiter) n'est PAS ici :
+c'est un concern transverse, traité en bord d'application par
+`IdempotentChargeService`. Ce service-ci débite, point — il ignore toute clé
+d'idempotence client.
 
 Ne dépend que des ports (PSP, repositories) : testable sans Flask ni réseau.
 """
@@ -59,20 +63,8 @@ class PaymentService:
         self._gateway = gateway
         self._retry = retry_policy or RetryPolicy()
 
-    def charge(self, invoice_id: str, idempotency_key: str, amount: Money) -> Payment:
-        if not idempotency_key:
-            raise ValidationError("idempotency_key requise")
-
-        # 1. Idempotence : rejouer renvoie le résultat initial sans re-débiter.
-        existing = self._payments.get_by_idempotency_key(idempotency_key)
-        if existing is not None:
-            logger.info(
-                "charge.idempotent_replay",
-                extra={"payment_id": existing.id, "idempotency_key": idempotency_key},
-            )
-            return existing
-
-        # 2. Vérifications métier.
+    def charge(self, invoice_id: str, amount: Money) -> Payment:
+        # 1. Vérifications métier.
         invoice = self._invoices.get(invoice_id)
         if invoice is None:
             raise InvoiceNotFound(f"facture introuvable: {invoice_id}")
@@ -82,20 +74,18 @@ class PaymentService:
             )
         invoice.mark_paid()  # lève AlreadyPaid si la facture n'est pas OPEN
 
-        # 3. Création du paiement PENDING, persisté avant l'appel PSP.
-        payment = Payment.create(
-            invoice_id=invoice.id, idempotency_key=idempotency_key, amount=amount
-        )
+        # 2. Création du paiement PENDING, persisté avant l'appel PSP.
+        payment = Payment.create(invoice_id=invoice.id, amount=amount)
         self._payments.add(payment)
         logger.info(
             "charge.started",
             extra={"payment_id": payment.id, "invoice_id": invoice.id},
         )
 
-        # 4. Appel PSP avec retry sur erreurs transitoires uniquement.
+        # 3. Appel PSP avec retry sur erreurs transitoires uniquement.
         payment = self._charge_with_retry(payment, invoice.customer_id)
 
-        # 5. Succès : marquer la facture payée.
+        # 4. Succès : marquer la facture payée.
         self._invoices.save(invoice.mark_paid())
         logger.info(
             "charge.succeeded",
@@ -116,7 +106,9 @@ class PaymentService:
                 result = self._gateway.charge(
                     amount=payment.amount,
                     customer_id=customer_id,
-                    idempotency_key=payment.idempotency_key,
+                    # clé d'idempotence du PSP : dérivée de l'id du paiement,
+                    # stable au fil des retries, sans lien avec la clé client.
+                    idempotency_key=payment.id,
                 )
             except PSPTransientError as exc:
                 last_transient = exc
@@ -131,13 +123,15 @@ class PaymentService:
                 if attempt < self._retry.max_attempts:
                     self._retry.sleep(self._retry.delay_for(attempt))
                 continue
-            except PSPDeclined:
+            except PSPDeclined as exc:
                 payment = payment.mark_failed()
                 self._payments.save(payment)
                 logger.warning(
                     "charge.declined",
                     extra={"payment_id": payment.id, "attempt": attempt},
                 )
+                # référencer le paiement FAILED pour la couche d'idempotence
+                exc.payment_id = payment.id
                 raise
 
             payment = payment.mark_succeeded(psp_reference=result.psp_reference)
@@ -152,4 +146,6 @@ class PaymentService:
             extra={"payment_id": payment.id, "attempts": payment.attempts},
         )
         assert last_transient is not None
+        # référencer le paiement FAILED pour la couche d'idempotence
+        last_transient.payment_id = payment.id
         raise last_transient

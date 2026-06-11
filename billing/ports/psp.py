@@ -29,4 +29,11 @@ class PaymentGateway(ABC):
 
     @abstractmethod
     def charge(self, *, amount: Money, customer_id: str, idempotency_key: str) -> ChargeResult:
+        """Débite le client.
+
+        `idempotency_key` est la clé d'idempotence *du PSP* (mécanisme propre à
+        Stripe & co. pour qu'un retour-réseau ne re-débite pas). Elle est
+        dérivée de l'id du paiement — stable au fil des retries — et n'a aucun
+        lien avec l'éventuelle clé d'idempotence du client appelant l'API.
+        """
         ...

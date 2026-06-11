@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+from billing.adapters.memory_idempotency import InMemoryIdempotencyStore
 from billing.adapters.memory_repo import (
     InMemoryInvoiceRepository,
     InMemoryPaymentRepository,
@@ -15,6 +16,7 @@ from billing.adapters.memory_repo import (
 from billing.adapters.mock_psp import MockPaymentGateway
 from billing.ports.psp import PaymentGateway
 from billing.ports.repository import InvoiceRepository, PaymentRepository
+from billing.services.idempotent_charge import IdempotentChargeService
 from billing.services.invoice_service import InvoiceService
 from billing.services.payment_service import PaymentService, RetryPolicy
 
@@ -25,7 +27,8 @@ class Dependencies:
     payments: PaymentRepository
     gateway: PaymentGateway
     invoice_service: InvoiceService
-    payment_service: PaymentService
+    # façade utilisée par l'API : idempotence (bord) + débit (cœur).
+    payment_service: IdempotentChargeService
 
 
 def build_dependencies(
@@ -36,13 +39,16 @@ def build_dependencies(
 ) -> Dependencies:
     invoices = InMemoryInvoiceRepository()
     payments = InMemoryPaymentRepository()
+    idempotency = InMemoryIdempotencyStore()
     gateway = gateway or MockPaymentGateway()
     retry = RetryPolicy(max_attempts=max_attempts, base_delay=retry_base_delay)
+
+    charges = PaymentService(invoices, payments, gateway, retry_policy=retry)
 
     return Dependencies(
         invoices=invoices,
         payments=payments,
         gateway=gateway,
         invoice_service=InvoiceService(invoices),
-        payment_service=PaymentService(invoices, payments, gateway, retry_policy=retry),
+        payment_service=IdempotentChargeService(charges, idempotency, payments),
     )
